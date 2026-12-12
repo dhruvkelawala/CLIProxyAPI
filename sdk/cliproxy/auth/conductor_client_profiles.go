@@ -172,19 +172,25 @@ func (m *Manager) validateProfileTarget(ctx context.Context, a *Auth, executor P
 	if policy.Mode == "automatic" {
 		return nil
 	}
-	if state := clientprofiles.Resolve(provider, policy, m.ClientProfileAccounts()); state != "available" {
+	// A credits attempt is upstream's retry on the same account after a quota
+	// error; upstream's credits rules decide its availability, not the cooldown.
+	credits := AntigravityCreditsRequested(ctx)
+	if state := clientprofiles.Resolve(provider, policy, m.ClientProfileAccounts()); state != "available" && (!credits || state != "target_unavailable") {
 		return profileExecutionError(state, provider)
 	}
 	current, exists := m.GetByID(a.ID)
 	if !exists || current == nil {
 		return profileExecutionError("target_removed", provider)
 	}
-	if current.Disabled || current.Status == StatusDisabled || accountLevelUnavailable(current, time.Now()) {
+	if current.Disabled || current.Status == StatusDisabled || (!credits && accountLevelUnavailable(current, time.Now())) {
 		return profileExecutionError("target_unavailable", provider)
 	}
 	model, _ := ctx.Value(profileModelContextKey{}).(string)
-	if blocked, _, _ := isAuthBlockedForModel(current, m.selectionModelKeyForAuth(current, model), time.Now()); requireRoutable && blocked {
-		return profileExecutionError("target_unavailable", provider)
+	if requireRoutable && !credits {
+		// Judge the token this request will use, as upstream selection does.
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, current, m.selectionModelKeyForAuth(current, model), time.Now(), opts.Headers); blocked {
+			return profileExecutionError("target_unavailable", provider)
+		}
 	}
 	ref, _ := current.Metadata[clientprofiles.AccountRefMetadataKey].(string)
 	executionRef, _ := a.Metadata[clientprofiles.AccountRefMetadataKey].(string)

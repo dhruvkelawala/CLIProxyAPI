@@ -50,38 +50,66 @@ func (*creditsProfileExecutor) HttpRequest(context.Context, *Auth, *http.Request
 	return nil, nil
 }
 
+// onlyProfileFixture binds a synthetic client key to a profile whose policy for
+// one provider is Only, pinned to a single enrolled account.
+type onlyProfileFixture struct {
+	manager  *Manager
+	hook     *captureResultHook
+	cfg      *internalconfig.Config
+	account  *Auth
+	provider string
+	model    string
+	bound    context.Context
+}
+
+func newOnlyProfileFixture(t *testing.T, provider, model string, executor ProviderExecutor, metadata map[string]any) onlyProfileFixture {
+	t.Helper()
+	policies := map[string]clientprofiles.Policy{"claude": {Mode: "automatic"}, "codex": {Mode: "automatic"}}
+	policies[provider] = clientprofiles.Policy{Mode: "only", AccountRef: creditsProfileRef}
+	cfg := &internalconfig.Config{}
+	cfg.APIKeys = []string{creditsProfileKey}
+	cfg.ClientProfiles = []clientprofiles.Profile{{Ref: creditsProfileRef, Label: "synthetic", Revision: 1, Policies: policies}}
+	cfg.ClientProfileKeys = []clientprofiles.Key{{Ref: creditsProfileRef, Label: "synthetic", ProfileRef: creditsProfileRef, Revision: 1, Fingerprint: clientprofiles.Fingerprint(creditsProfileKey)}}
+	hook := &captureResultHook{}
+	// An enrollment-capable store makes the account a supported profile target.
+	manager := NewManager(&runtimeOnlyEnrollmentStore{}, nil, hook)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(executor)
+	metadata[clientprofiles.AccountRefMetadataKey] = creditsProfileRef
+	account := &Auth{ID: provider + "-profile-target", Provider: provider, Status: StatusActive, Metadata: metadata}
+	if _, err := manager.Register(WithSkipPersist(context.Background()), account); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(account.ID, provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(account.ID) })
+	snapshot, err := clientprofiles.Binding(cfg.ClientProfiles, cfg.ClientProfileKeys, creditsProfileKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return onlyProfileFixture{manager, hook, cfg, account, provider, model, clientprofiles.WithBinding(context.Background(), snapshot)}
+}
+
+// constrain applies the profile the way Manager.Execute does before selection.
+func (f onlyProfileFixture) constrain(t *testing.T) (context.Context, cliproxyexecutor.Options) {
+	t.Helper()
+	ctx, opts, err := f.manager.constrainClientProfile(f.bound, []string{f.provider}, f.model, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, opts
+}
+
 // The Antigravity credits fallback is reachable for an Antigravity Only client
 // profile. A profile refusal there must not be recorded against the account,
 // and a profile revoked while the credential is being prepared must not run.
 func TestClientProfileAntigravityCreditsFallback(t *testing.T) {
 	setup := func(t *testing.T) (*Manager, *captureResultHook, *creditsProfileExecutor, *internalconfig.Config, context.Context, cliproxyexecutor.Options, []creditsCandidateEntry) {
 		t.Helper()
-		cfg := &internalconfig.Config{}
-		cfg.APIKeys = []string{creditsProfileKey}
-		cfg.ClientProfiles = []clientprofiles.Profile{{Ref: creditsProfileRef, Label: "synthetic", Revision: 1, Policies: map[string]clientprofiles.Policy{"antigravity": {Mode: "only", AccountRef: creditsProfileRef}, "claude": {Mode: "automatic"}, "codex": {Mode: "automatic"}}}}
-		cfg.ClientProfileKeys = []clientprofiles.Key{{Ref: creditsProfileRef, Label: "synthetic", ProfileRef: creditsProfileRef, Revision: 1, Fingerprint: clientprofiles.Fingerprint(creditsProfileKey)}}
-		hook := &captureResultHook{}
-		// An enrollment-capable store makes the account a supported profile target.
-		manager := NewManager(&runtimeOnlyEnrollmentStore{}, nil, hook)
-		manager.SetConfig(cfg)
 		executor := &creditsProfileExecutor{}
-		manager.RegisterExecutor(executor)
-		account := &Auth{ID: "credits-profile-a", Provider: "antigravity", Status: StatusActive, Metadata: map[string]any{"type": "antigravity", "access_token": "synthetic", clientprofiles.AccountRefMetadataKey: creditsProfileRef}}
-		if _, err := manager.Register(WithSkipPersist(context.Background()), account); err != nil {
-			t.Fatal(err)
-		}
-		registry.GetGlobalRegistry().RegisterClient(account.ID, "antigravity", []*registry.ModelInfo{{ID: creditsProfileModel}})
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(account.ID) })
-		snapshot, err := clientprofiles.Binding(cfg.ClientProfiles, cfg.ClientProfileKeys, creditsProfileKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, opts, err := manager.constrainClientProfile(clientprofiles.WithBinding(context.Background(), snapshot), []string{"antigravity"}, creditsProfileModel, cliproxyexecutor.Options{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		current, _ := manager.GetByID(account.ID)
-		return manager, hook, executor, cfg, ctx, opts, []creditsCandidateEntry{{auth: current, executor: executor, provider: "antigravity"}}
+		f := newOnlyProfileFixture(t, "antigravity", creditsProfileModel, executor, map[string]any{"type": "antigravity", "access_token": "synthetic"})
+		ctx, opts := f.constrain(t)
+		current, _ := f.manager.GetByID(f.account.ID)
+		return f.manager, f.hook, executor, f.cfg, ctx, opts, []creditsCandidateEntry{{auth: current, executor: executor, provider: "antigravity"}}
 	}
 	revoke := func(manager *Manager, cfg *internalconfig.Config) func() {
 		return func() {

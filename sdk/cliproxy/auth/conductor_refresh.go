@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clientprofiles"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1945,6 +1946,14 @@ func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string
 	}
 	if !m.lazyAntigravityCatalogEnabled() {
 		return
+	}
+	if _, targeted := ctx.Value(profileTargetContextKey{}).(string); !targeted && clientprofiles.Strict(ctx) {
+		// The handler can discover before Execute applies the profile; resolve
+		// the bound account first so its refresh guard sees the same target.
+		var errProfile error
+		if ctx, _, errProfile = m.constrainClientProfile(ctx, []string{"antigravity"}, model, cliproxyexecutor.Options{}); errProfile != nil {
+			return
+		}
 	}
 	m.mu.RLock()
 	f := m.lazyAntigravityCatalog
