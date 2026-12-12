@@ -296,6 +296,25 @@ func (c *SessionCache) Get(sessionID string) (string, bool) {
 	return authID, ok
 }
 
+// affinityKeysAcrossCallers lists the live keys for one provider, session and
+// model under every caller scope, including the unscoped key, without side effects.
+func (c *SessionCache) affinityKeysAcrossCallers(baseKey string) []string {
+	if c == nil || baseKey == "" {
+		return nil
+	}
+	scopedSuffix := "\x00" + baseKey
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	var keys []string
+	for key, entry := range c.entries {
+		if (key == baseKey || strings.HasSuffix(key, scopedSuffix)) && now.Before(entry.expiresAt) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // GetWithState retrieves the bound auth ID and cross-account failover lineage
 // without refreshing TTL or changing eviction order.
 func (c *SessionCache) GetWithState(sessionID string) (string, bool, bool) {

@@ -3421,9 +3421,11 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		for _, candProvider := range providers {
 			for _, cand := range candidates {
 				bounded := cliproxysession.BoundSessionIdentity(cand)
-				key := sessionAffinityCacheKey(candProvider, bounded, modelKey, "")
-				if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
-					foundAuths[authID] = struct{}{}
+				// Host diagnostics observe every caller's binding; conflicting accounts are ambiguous.
+				for _, key := range s.cache.affinityKeysAcrossCallers(sessionAffinityCacheKey(candProvider, bounded, modelKey, "")) {
+					if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
+						foundAuths[authID] = struct{}{}
+					}
 				}
 			}
 		}
