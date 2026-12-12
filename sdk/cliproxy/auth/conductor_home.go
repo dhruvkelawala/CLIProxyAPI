@@ -3099,6 +3099,9 @@ func (m *Manager) antigravityCreditsStateModel(auth *Auth, routeModel string) st
 }
 
 func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Context, c creditsCandidateEntry, routeModel string, creditsOpts cliproxyexecutor.Options, errPrepare error) error {
+	if isClientProfileDenial(errPrepare) {
+		return errPrepare
+	}
 	if errCtx := creditsCtx.Err(); errCtx != nil {
 		return errCtx
 	}
@@ -3263,6 +3266,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			}
 			creditsCtx = refreshExecCtx(creditsCtx)
 			executionSeq := m.nextExecutionSeq()
+			if errProfile := m.validateProfileExecution(creditsCtx, c.auth, c.executor, execOpts); errProfile != nil {
+				return cliproxyexecutor.Response{}, false, errProfile
+			}
 			resp, errExec := c.executor.Execute(creditsCtx, c.auth, execReq, execOpts)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(creditsCtx, errExec)
@@ -3284,6 +3290,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 					didRefreshOnUnauthorized = true
 					creditsCtx = refreshExecCtx(m.newUpstreamAttemptContext(creditsCtx))
 					executionSeq = m.nextExecutionSeq()
+					if errProfile := m.validateProfileExecution(creditsCtx, c.auth, c.executor, execOpts); errProfile != nil {
+						return cliproxyexecutor.Response{}, false, errProfile
+					}
 					resp, errExec = c.executor.Execute(creditsCtx, c.auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(creditsCtx, errExec)
