@@ -2020,7 +2020,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			if isRequestStopError(errPrepare) {
+			if isClientProfileDenial(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if preparedAuth != nil {
@@ -2384,7 +2384,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			if isRequestStopError(errPrepare) {
+			if isClientProfileDenial(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if preparedAuth != nil {
@@ -2945,7 +2945,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			preparedAuth, errPrepare = m.prepareRequestAuth(execCtx, executor, auth)
 		}
 		if errPrepare != nil {
-			if isRequestStopError(errPrepare) {
+			if isClientProfileDenial(errPrepare) {
 				releaseAttempt()
 				return nil, errPrepare
 			}

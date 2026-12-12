@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,6 +15,13 @@ type profileModelContextKey struct{}
 
 func profileExecutionError(code, field string) error {
 	return wrapRequestStopError(clientprofiles.Denied(code, field))
+}
+
+// isClientProfileDenial reports a client-profile refusal. It says nothing about
+// the account, so it stops the request without recording a credential failure.
+func isClientProfileDenial(err error) bool {
+	var denied *clientprofiles.ExecutionError
+	return errors.As(err, &denied)
 }
 
 // ValidateClientProfile rejects obsolete accepted associations, including Automatic sessions.
