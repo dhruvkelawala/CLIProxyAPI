@@ -138,7 +138,10 @@ func TestClaudeQuotaRecoveryRequiresConfirmedAllowance(t *testing.T) {
 		{name: "weekly exhausted", body: `{"five_hour":{"utilization":0},"seven_day":{"utilization":100}}`},
 		{name: "missing weekly window", body: `{"five_hour":{"utilization":0}}`},
 		{name: "unknown utilization", body: `{"five_hour":{},"seven_day":{"utilization":0}}`},
-		{name: "null window", body: `{"five_hour":null,"seven_day":{"utilization":0}}`},
+		{name: "null window without current limits", body: `{"five_hour":null,"seven_day":{"utilization":3},"limits":[]}`},
+		{name: "missing window with current limits", body: `{"seven_day":{"utilization":3},"limits":[{"kind":"weekly_all","is_active":true,"percent":3}]}`},
+		{name: "null window with expired weekly limit", body: `{"five_hour":null,"seven_day":{"utilization":3},"limits":[{"kind":"weekly_all","is_active":false,"percent":3}]}`},
+		{name: "null window with exhausted scoped limit", body: `{"five_hour":null,"seven_day":{"utilization":3},"limits":[{"kind":"weekly_all","is_active":true,"percent":3},{"kind":"weekly_scoped","is_active":true,"percent":100}]}`},
 		{name: "locked window", body: `{"five_hour":{"utilization":0,"locked_reason":"account_locked"},"seven_day":{"utilization":0}}`},
 		{name: "negative utilization", body: `{"five_hour":{"utilization":-1},"seven_day":{"utilization":0}}`},
 		{name: "scoped exhaustion", body: `{"five_hour":{"utilization":0},"seven_day":{"utilization":0},"seven_day_opus":{"utilization":100}}`},
@@ -190,11 +193,19 @@ func TestClaudeQuotaRecoveryRequiresConfirmedAllowance(t *testing.T) {
 	}
 }
 
-func TestClaudeManualQuotaResetResumesRouting(t *testing.T) {
+func TestClaudeQuotaRecoveryResumesRoutingWithoutAnActiveSessionWindow(t *testing.T) {
 	const model = "claude-opus-5-5"
 	id := uuid.NewString()
 	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		body := `{"five_hour":{"utilization":0},"seven_day":{"utilization":0},"cedar_ember":{"at_limit":false}}`
+		body := `{
+			"five_hour":null,
+			"seven_day":{"utilization":3},
+			"cedar_ember":{"at_limit":false,"exhausted":[]},
+			"limits":[
+				{"kind":"weekly_all","is_active":true,"percent":3},
+				{"kind":"weekly_scoped","is_active":false,"percent":0}
+			]
+		}`
 		if req.URL.Path == "/v1/messages" {
 			body = `{"id":"msg_recovered","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 		} else if req.Method != http.MethodGet || req.URL.String() != "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1" {
@@ -249,6 +260,6 @@ func TestClaudeManualQuotaResetResumesRouting(t *testing.T) {
 		Model: model, Payload: []byte(`{"model":"claude-opus-5-5","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}`),
 	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
 	if errExecute != nil {
-		t.Fatalf("routing after manual quota reset: %v", errExecute)
+		t.Fatalf("routing after quota recovery: %v", errExecute)
 	}
 }

@@ -11,7 +11,9 @@ func ClaudeUsageAvailable(body []byte) (bool, error) {
 	if errJSON := json.Unmarshal(body, &usage); errJSON != nil {
 		return false, fmt.Errorf("decode Claude usage: %w", errJSON)
 	}
-	if !claudeUsageWindowAvailable(usage["five_hour"]) || !claudeUsageWindowAvailable(usage["seven_day"]) {
+	session := usage["five_hour"]
+	sessionAvailable := claudeUsageWindowAvailable(session)
+	if (!sessionAvailable && string(session) != "null") || !claudeUsageWindowAvailable(usage["seven_day"]) {
 		return false, nil
 	}
 	for _, name := range []string{"seven_day_oauth_apps", "seven_day_opus", "seven_day_sonnet", "seven_day_cowork", "seven_day_omelette", "seven_day_overage_included"} {
@@ -29,8 +31,11 @@ func ClaudeUsageAvailable(body []byte) (bool, error) {
 			return false, nil
 		}
 	}
+	var activeWeeklyLimit bool
 	if raw := usage["limits"]; len(raw) != 0 {
 		var limits []struct {
+			Kind    string   `json:"kind"`
+			Active  bool     `json:"is_active"`
 			Percent *float64 `json:"percent"`
 		}
 		if json.Unmarshal(raw, &limits) != nil {
@@ -40,9 +45,10 @@ func ClaudeUsageAvailable(body []byte) (bool, error) {
 			if limit.Percent == nil || *limit.Percent < 0 || *limit.Percent >= 100 {
 				return false, nil
 			}
+			activeWeeklyLimit = activeWeeklyLimit || (limit.Kind == "weekly_all" && limit.Active)
 		}
 	}
-	return true, nil
+	return sessionAvailable || activeWeeklyLimit, nil
 }
 
 func claudeUsageWindowAvailable(raw json.RawMessage) bool {
