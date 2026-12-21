@@ -470,6 +470,34 @@ func (c *SessionCache) isReleasedAfterForModelLocked(authID string, sessionIDs [
 	return false
 }
 
+// isReleasedAfterForKeysLocked guards a delayed binding write: it applies the
+// auth and session release checks, plus the per-model release record for every
+// model the keys would bind. A release that kept rebind-on: never models still
+// blocks keys for any other model, so the write cannot recreate a cleared binding.
+func (c *SessionCache) isReleasedAfterForKeysLocked(authID string, sessionIDs []string, minEpoch uint64, provider, callerScope, canonicalCacheKey string, primaryKeys []string, aliasCandidates []sessionAliasCandidate) bool {
+	if c.isReleasedAfterForModelLocked(authID, sessionIDs, minEpoch, sessionAffinityCacheKeyModel(canonicalCacheKey), provider, callerScope) {
+		return true
+	}
+	if c.releasedUnprotectedAuths == nil {
+		return false
+	}
+	isReleasedKey := func(key string) bool {
+		return key != "" && key != canonicalCacheKey &&
+			c.releasedUnprotectedAuths.isReleasedAfter(authID, minEpoch, sessionAffinityCacheKeyModel(key))
+	}
+	for _, key := range primaryKeys {
+		if isReleasedKey(key) {
+			return true
+		}
+	}
+	for _, candidate := range aliasCandidates {
+		if isReleasedKey(candidate.cacheKey) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *SessionCache) isReleasedAfterLocked(authID string, sessionIDs []string, minEpoch uint64, scoped ...string) bool {
 	if c.releasedAuths != nil && c.releasedAuths.epoch(authID) > minEpoch {
 		return true
@@ -1312,7 +1340,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchangedWithEpoc
 		}
 	}
 
-	if c.isReleasedAfterForModelLocked(authID, guardedSessionIDs, minEpoch, sessionAffinityCacheKeyModel(canonicalCacheKey), provider, callerScope) {
+	if c.isReleasedAfterForKeysLocked(authID, guardedSessionIDs, minEpoch, provider, callerScope, canonicalCacheKey, primaryKeys, aliasCandidates) {
 		return false, concurrentExplicitBinding{}, false, c.invalidationEpoch
 	}
 	if canonicalCacheKey != "" {
@@ -1366,7 +1394,7 @@ func (c *SessionCache) setSessionAliasesAdoptedPreserveOtherLiveBindings(
 	now := c.now()
 	callerScope := sessionBindingCallerScope(callerScopes)
 
-	if c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, callerScope) {
+	if c.isReleasedAfterForKeysLocked(authID, guardedSessionIDs, minEpoch, provider, callerScope, canonicalCacheKey, primaryKeys, aliasCandidates) {
 		return false
 	}
 
@@ -1429,7 +1457,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersGuarded(authID, pro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes)) {
+	if checkEpoch && c.isReleasedAfterForKeysLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes), canonicalCacheKey, primaryKeys, aliasCandidates) {
 		return false
 	}
 	now := c.now()
@@ -1467,7 +1495,7 @@ func (c *SessionCache) setAliasesWithCrossAccountPreserveForeignOwnersGuarded(au
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	if checkEpoch && c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes)) {
+	if checkEpoch && c.isReleasedAfterForKeysLocked(authID, guardedSessionIDs, minEpoch, provider, sessionBindingCallerScope(callerScopes), canonicalCacheKey, primaryKeys, aliasCandidates) {
 		return false
 	}
 	now := c.now()
