@@ -2890,6 +2890,10 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		if sessionBindingRestorer != nil {
 			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+		}
+		// Advisor and restore callbacks wait on plugins, so the selector re-reads
+		// live credential state after either returns.
+		if sessionBindingAdvisor != nil || sessionBindingRestorer != nil {
 			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
 				isSelectorCurrent: func() bool {
 					return m.selectorGeneration.Load() == selectorGen
@@ -3476,6 +3480,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		if sessionBindingRestorer != nil {
 			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+		}
+		// Advisor and restore callbacks wait on plugins, so the selector re-reads
+		// live credential state after either returns.
+		if sessionBindingAdvisor != nil || sessionBindingRestorer != nil {
 			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
 				isSelectorCurrent: func() bool {
 					return m.selectorGeneration.Load() == selectorGen

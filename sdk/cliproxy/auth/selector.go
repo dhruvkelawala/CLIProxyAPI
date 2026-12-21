@@ -2226,6 +2226,31 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
+	// Advisor and restore callbacks wait on plugins. When the manager supplies a
+	// live evaluator, refresh the candidate snapshot after they return so later
+	// decisions see current credential state (weights, cooldowns, disabled).
+	liveEval := sessionBindingRestoreLiveEvaluatorFromContext(ctx)
+	refreshCandidatesAfterLookup := func(checkNow time.Time) error {
+		freshAvailable, freshAvailability, freshTransient, refreshed, errRefresh := s.refreshLiveCandidates(ctx, checkNow)
+		if !refreshed {
+			return nil
+		}
+		availabilityCandidates = freshAvailability
+		auths = freshAvailability
+		agProviders, isAG = antigravityAffinityProviders(provider, availabilityCandidates)
+		if ctx != nil {
+			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
+		}
+		if errRefresh != nil {
+			available = nil
+			fallbackAuths = nil
+			return errRefresh
+		}
+		available = freshAvailable
+		fallbackAuths = highestPriorityAuths(available)
+		return nil
+	}
+
 	commitAdvisorBinding := func(
 		proposed *Auth,
 		expectedAuthID string,
@@ -2241,6 +2266,22 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		replaceableAuthIDs := make(map[string]struct{}, 2)
 		if expectedAuthID != "" {
 			replaceableAuthIDs[expectedAuthID] = struct{}{}
+		}
+		// The proposal and any concurrent binding are judged on live state: a
+		// credential disabled while the advisor waited is neither returned nor adopted.
+		errRefresh := refreshCandidatesAfterLookup(s.now())
+		if pickSchedulerAuthByID(available, auth.ID) == nil {
+			releaseAffinityReservation(&reservation)
+			emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
+			reportOutcome = nil
+			if errRefresh != nil {
+				return nil, errRefresh
+			}
+			var errRepick error
+			auth, errRepick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+			if errRepick != nil || auth == nil {
+				return auth, errRepick
+			}
 		}
 		for attempt := 0; attempt < maxConcurrentBindAttempts; attempt++ {
 			crossAccount := computeCrossAccount(auth, prevAuthID, prevXA)
@@ -2600,32 +2641,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return nil, false, nil
 	}
 
-	liveEval := sessionBindingRestoreLiveEvaluatorFromContext(ctx)
-	refreshCandidatesAfterLookup := func(checkNow time.Time) error {
-		if liveEval == nil || liveEval.refreshCandidates == nil {
-			return nil
-		}
-		freshAvailable, freshAvailability, freshTransient, errRefresh := liveEval.refreshCandidates(checkNow)
-		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
-			freshAvailability = positiveWeightAuths(freshAvailability)
-			freshAvailable = positiveWeightAuths(freshAvailable)
-		}
-		availabilityCandidates = freshAvailability
-		auths = freshAvailability
-		agProviders, isAG = antigravityAffinityProviders(provider, availabilityCandidates)
-		if ctx != nil {
-			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
-		}
-		if errRefresh != nil {
-			available = nil
-			fallbackAuths = nil
-			return errRefresh
-		}
-		available = freshAvailable
-		fallbackAuths = highestPriorityAuths(available)
-		return nil
-	}
-
 	attemptedRestoreLookup := false
 	if isExplicitSession && failedOverFromAuthID == "" && len(available) > 0 && pinnedAuthIDFromMetadata(opts.Metadata) == "" && s.cache != nil {
 		if restorer := sessionBindingRestorerFromContext(ctx); restorer != nil {
@@ -2823,6 +2838,22 @@ func emitSessionBindingOutcome(report func(result string, selectionID string), o
 		}
 	}()
 	report(result, selectionID)
+}
+
+// refreshLiveCandidates re-reads candidates through the manager's live evaluator
+// after a plugin callback has waited. refreshed is false when no evaluator is
+// installed, and callers then keep their snapshot.
+func (s *SessionAffinitySelector) refreshLiveCandidates(ctx context.Context, now time.Time) (freshAvailable, freshAvailability []*Auth, freshTransient map[string]struct{}, refreshed bool, errRefresh error) {
+	liveEval := sessionBindingRestoreLiveEvaluatorFromContext(ctx)
+	if liveEval == nil || liveEval.refreshCandidates == nil {
+		return nil, nil, nil, false, nil
+	}
+	freshAvailable, freshAvailability, freshTransient, errRefresh = liveEval.refreshCandidates(now)
+	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+		freshAvailability = positiveWeightAuths(freshAvailability)
+		freshAvailable = positiveWeightAuths(freshAvailable)
+	}
+	return freshAvailable, freshAvailability, freshTransient, true, errRefresh
 }
 
 func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
@@ -3492,6 +3523,35 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 	if auth == nil {
 		return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+	}
+	if calledAdvisor {
+		// The advisor waited on a plugin: judge the proposal and any concurrent
+		// LCP binding on live state, so a credential disabled meanwhile is
+		// neither returned nor adopted.
+		now = time.Now()
+		freshAvailable, freshAvailability, freshTransient, refreshed, errRefresh := s.refreshLiveCandidates(ctx, now)
+		if refreshed {
+			availabilityCandidates = freshAvailability
+			auths = freshAvailability
+			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
+			available = freshAvailable
+			fallbackAuths = highestPriorityAuths(available)
+			if pickSchedulerAuthByID(available, auth.ID) == nil {
+				releaseAffinityReservation(reservation)
+				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
+				reportOutcome = nil
+				if errRefresh != nil {
+					return nil, true, errRefresh
+				}
+				auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+				if errPick != nil {
+					return nil, true, errPick
+				}
+				if auth == nil {
+					return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+				}
+			}
+		}
 	}
 	if !ok {
 		mergeReleasedLCP := func(targetNS string) {
