@@ -103,11 +103,20 @@ func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 			{name: "between_tools", thinking: `{"type":"between_tools"}`, wantBinding: false},
 		} {
 			t.Run(model+"_"+tc.name, func(t *testing.T) {
+				rawType := ojson.GetBytes([]byte(tc.thinking), "type").String()
+				if got := claudeThinkingTypeAcceptsBlockBinding(model, rawType); got != tc.wantBinding {
+					t.Fatalf("claudeThinkingTypeAcceptsBlockBinding(%q, %q) = %t, want %t", model, rawType, got, tc.wantBinding)
+				}
+
+				// When the catalog lists the model, the thinking pipeline rewrites
+				// enabled and disabled to adaptive before the executor runs, so the
+				// end-to-end rule is: block_binding goes out only with adaptive thinking.
 				payload := []byte(`{"model":"` + model + `","thinking":` + tc.thinking + `, "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"` + preservedThinkingTestSignature + `"}]},{"role":"user","content":"continue"}]}`)
 				seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, model, payload)
 				hasBinding := ojson.GetBytes(seenBody, "thinking.block_binding").Exists()
-				if hasBinding != tc.wantBinding {
-					t.Fatalf("thinking.block_binding exists = %t, want %t; body=%s", hasBinding, tc.wantBinding, seenBody)
+				sentAdaptive := ojson.GetBytes(seenBody, "thinking.type").String() == "adaptive"
+				if hasBinding != sentAdaptive || (tc.wantBinding && !hasBinding) {
+					t.Fatalf("thinking.block_binding exists = %t with outgoing adaptive = %t (raw %s); body=%s", hasBinding, sentAdaptive, rawType, seenBody)
 				}
 			})
 		}
