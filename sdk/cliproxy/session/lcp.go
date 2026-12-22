@@ -1470,6 +1470,54 @@ func (m *MerklePrefixMatcher) BindFingerprintsWithSessionIDIfUnchanged(
 	return primaryRes, secondaryRes, MerklePrefixMatch{}, "", bound, secondaryBound, false
 }
 
+// PeekConcurrentBinding reports the live binding that
+// BindFingerprintsWithSessionIDIfUnchanged would treat as concurrent: a match in
+// primaryNamespace, then secondaryNamespace, whose AuthID is non-empty and not in
+// replaceableAuthIDs. It does not bind, refresh expiration or change access order.
+func (m *MerklePrefixMatcher) PeekConcurrentBinding(
+	primaryNamespace, secondaryNamespace string,
+	fingerprints, tailFingerprints []string,
+	envDigest string,
+	minPrefixLength int,
+	replaceableAuthIDs map[string]struct{},
+) (MerklePrefixMatch, string, bool) {
+	trimmedPrimary := strings.TrimSpace(primaryNamespace)
+	trimmedSecondary := strings.TrimSpace(secondaryNamespace)
+	if m == nil || trimmedPrimary == "" {
+		return MerklePrefixMatch{}, "", false
+	}
+	if len(tailFingerprints) == 0 {
+		tailFingerprints = extractTailFingerprints(fingerprints)
+	}
+	if envDigest == "" {
+		envDigest = fallbackEnvironmentDigest(fingerprints, minPrefixLength)
+	}
+	var ok bool
+	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+		return MerklePrefixMatch{}, "", false
+	}
+	isReplaceable := func(id string) bool {
+		if id == "" {
+			return true
+		}
+		_, okReplace := replaceableAuthIDs[id]
+		return okReplace
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	now := m.now()
+	if match, matchOK := m.matchLocked(primaryNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now, false); matchOK && !isReplaceable(match.AuthID) {
+		return match, primaryNamespace, true
+	}
+	if trimmedSecondary != "" && trimmedSecondary != trimmedPrimary {
+		if match, matchOK := m.matchLocked(secondaryNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now, false); matchOK && !isReplaceable(match.AuthID) {
+			return match, secondaryNamespace, true
+		}
+	}
+	return MerklePrefixMatch{}, "", false
+}
+
 func (m *MerklePrefixMatcher) bindFingerprintsWithSessionIDGuarded(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, authID, preferredSessionID string, minGeneration uint64, checkRelease bool) (MerklePrefixBindResult, bool) {
 	trimmedNS := strings.TrimSpace(namespace)
 	trimmedAuthID := strings.TrimSpace(authID)

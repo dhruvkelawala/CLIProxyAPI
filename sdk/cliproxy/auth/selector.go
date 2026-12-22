@@ -2267,11 +2267,73 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if expectedAuthID != "" {
 			replaceableAuthIDs[expectedAuthID] = struct{}{}
 		}
+		// handleConcurrent resolves a live binding another request made while
+		// this pick waited, as a fresh pick would: adopt a live credential, refuse
+		// a protected one, or fail over without rebinding. It reports the advisor
+		// outcome as superseded when it resolves. resolved is false when the
+		// binding may be replaced; the binding then joins replaceableAuthIDs.
+		handleConcurrent := func(existing concurrentExplicitBinding) (*Auth, bool, error) {
+			existingXA := existing.crossAccount
+			existingAliasOnly := false
+			adopted := adoptCanonicalSessionID(existing.sessionID, existing.aliases)
+			if existing.fromAlias {
+				if isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
+					existingAliasOnly = true
+					aliasAffinityOnly = true
+					existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+				}
+			} else if slices.Contains(existing.aliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
+				existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+			}
+			if existingAuth := pickSchedulerAuthByID(available, existing.authID); existingAuth != nil {
+				if existingXA && opts.Metadata != nil {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, agProviders, preferExactModel)
+				entry.Infof("session-affinity: adopted concurrent binding after advisor | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
+				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
+				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
+				return picked, true, errReserve
+			}
+			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
+				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, s.now())
+				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
+				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+				return nil, true, errBound
+			}
+			if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, s.now()) {
+				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+				if errFailover != nil || failoverAuth == nil {
+					emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+					return failoverAuth, true, errFailover
+				}
+				failoverXA := existingXA || failoverAuth.ID != existing.authID
+				if opts.Metadata != nil && failoverXA {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				entry.Infof("session-affinity: concurrent binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, failoverAuth.ID, provider, model)
+				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID)
+				return failoverAuth, true, nil
+			}
+			replaceableAuthIDs[existing.authID] = struct{}{}
+			prevAuthID = existing.authID
+			prevXA = prevXA || existingXA
+			return nil, false, nil
+		}
 		// The proposal and any concurrent binding are judged on live state: a
-		// credential disabled while the advisor waited is neither returned nor adopted.
+		// credential changed while the advisor waited is returned as it is now,
+		// and one disabled meanwhile is neither returned nor adopted.
 		errRefresh := refreshCandidatesAfterLookup(s.now())
-		if pickSchedulerAuthByID(available, auth.ID) == nil {
+		if freshAuth := pickSchedulerAuthByID(available, auth.ID); freshAuth != nil {
+			auth = freshAuth
+		} else {
 			releaseAffinityReservation(&reservation)
+			// A concurrent binding decides the result before the proposal's fallback.
+			if existing, hasConcurrent := peekConcurrentExplicit(replaceableAuthIDs, agProviders, preferExactModel); hasConcurrent {
+				if picked, resolved, errConcurrent := handleConcurrent(existing); resolved {
+					return picked, errConcurrent
+				}
+			}
 			emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
 			reportOutcome = nil
 			if errRefresh != nil {
@@ -2299,51 +2361,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return auth, nil
 			}
 			releaseAffinityReservation(&reservation)
-			existingXA := existing.crossAccount
-			existingAliasOnly := false
-			adopted := adoptCanonicalSessionID(existing.sessionID, existing.aliases)
-			if existing.fromAlias {
-				if isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
-					existingAliasOnly = true
-					aliasAffinityOnly = true
-					existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
-				}
-			} else if slices.Contains(existing.aliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
-				existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+			if picked, resolved, errConcurrent := handleConcurrent(existing); resolved {
+				return picked, errConcurrent
 			}
-			if existingAuth := pickSchedulerAuthByID(available, existing.authID); existingAuth != nil {
-				if existingXA && opts.Metadata != nil {
-					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
-				}
-				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, agProviders, preferExactModel)
-				entry.Infof("session-affinity: adopted concurrent binding after advisor | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
-				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
-				return picked, errReserve
-			}
-			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
-				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, s.now())
-				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
-				return nil, errBound
-			}
-			if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, s.now()) {
-				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
-				if errFailover != nil || failoverAuth == nil {
-					emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
-					return failoverAuth, errFailover
-				}
-				failoverXA := existingXA || failoverAuth.ID != existing.authID
-				if opts.Metadata != nil && failoverXA {
-					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
-				}
-				entry.Infof("session-affinity: concurrent binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, failoverAuth.ID, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID)
-				return failoverAuth, nil
-			}
-			replaceableAuthIDs[existing.authID] = struct{}{}
-			prevAuthID = existing.authID
-			prevXA = prevXA || existingXA
 			var errReserve error
 			auth, errReserve = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			if errReserve != nil || auth == nil {
@@ -3524,35 +3544,6 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if auth == nil {
 		return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
 	}
-	if calledAdvisor {
-		// The advisor waited on a plugin: judge the proposal and any concurrent
-		// LCP binding on live state, so a credential disabled meanwhile is
-		// neither returned nor adopted.
-		now = time.Now()
-		freshAvailable, freshAvailability, freshTransient, refreshed, errRefresh := s.refreshLiveCandidates(ctx, now)
-		if refreshed {
-			availabilityCandidates = freshAvailability
-			auths = freshAvailability
-			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
-			available = freshAvailable
-			fallbackAuths = highestPriorityAuths(available)
-			if pickSchedulerAuthByID(available, auth.ID) == nil {
-				releaseAffinityReservation(reservation)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
-				reportOutcome = nil
-				if errRefresh != nil {
-					return nil, true, errRefresh
-				}
-				auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
-				if errPick != nil {
-					return nil, true, errPick
-				}
-				if auth == nil {
-					return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
-				}
-			}
-		}
-	}
 	if !ok {
 		mergeReleasedLCP := func(targetNS string) {
 			if targetNS == "" {
@@ -3592,52 +3583,12 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		if ok && match.AuthID != "" {
 			replaceableAuthIDs[match.AuthID] = struct{}{}
 		}
-		for attempt := 0; attempt < maxConcurrentLCPAttempts; attempt++ {
-			crossAccount = matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
-			bindingCrossAccount = matchedCrossAccount || crossAccount
-			bindAuthID = auth.ID
-			mirrorAG = agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
-			primaryTargetNS := namespace
-			secondaryTargetNS := agNamespace
-			if mirrorAG && matchedNamespace == agNamespace {
-				primaryTargetNS = agNamespace
-				secondaryTargetNS = namespace
-			}
-			mirrorSecondary := mirrorAG && secondaryTargetNS != "" && secondaryTargetNS != primaryTargetNS
-			preferredBindSessionID := ""
-			if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) && matchedNamespace == primaryTargetNS {
-				preferredBindSessionID = match.SessionID
-			}
-			var (
-				secondaryRes    cliproxysession.MerklePrefixBindResult
-				existingMatch   cliproxysession.MerklePrefixMatch
-				concurrentNS    string
-				secondaryBound  bool
-				concurrentMatch bool
-			)
-			bindRes, secondaryRes, existingMatch, concurrentNS, boundOK, secondaryBound, concurrentMatch = s.matcher.BindFingerprintsWithSessionIDIfUnchanged(
-				primaryTargetNS, secondaryTargetNS, mirrorSecondary,
-				fingerprints, tailFingerprints, envDigest, minPrefixLength,
-				bindAuthID, preferredBindSessionID, startGen, replaceableAuthIDs,
-			)
-			if !concurrentMatch {
-				if primaryTargetNS == agNamespace {
-					agMirrorGen = bindRes.AccessNumber
-					if secondaryBound {
-						primaryGen = secondaryRes.AccessNumber
-					}
-				} else {
-					primaryGen = bindRes.AccessNumber
-					if secondaryBound {
-						agMirrorGen = secondaryRes.AccessNumber
-					}
-				}
-				if opts.Metadata != nil && crossAccount {
-					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
-				}
-				break
-			}
-			releaseAffinityReservation(reservation)
+		// handleConcurrentLCP resolves a live LCP binding another request made
+		// while this pick waited, as a fresh pick would: adopt a live credential,
+		// refuse a protected one, or fail over without rebinding. It reports the
+		// advisor outcome as superseded when it resolves. resolved is false when
+		// the binding may be replaced; the binding then joins replaceableAuthIDs.
+		handleConcurrentLCP := func(existingMatch cliproxysession.MerklePrefixMatch, concurrentNS string) (*Auth, bool, error) {
 			if existingAuth := pickSchedulerAuthByID(available, existingMatch.AuthID); existingAuth != nil {
 				if refreshed, okRefreshed := s.matcher.MatchFingerprintsWithContext(concurrentNS, fingerprints, tailFingerprints, envDigest, minPrefixLength); okRefreshed && refreshed.AuthID == existingAuth.ID {
 					existingMatch = refreshed
@@ -3704,6 +3655,91 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			replaceableAuthIDs[existingMatch.AuthID] = struct{}{}
 			failedOverFromAuthID = existingMatch.AuthID
 			matchedCrossAccount = matchedCrossAccount || existingMatch.CrossAccount
+			return nil, false, nil
+		}
+		// The advisor waited on a plugin: judge the proposal and any concurrent
+		// LCP binding on live state, so a credential changed meanwhile is returned
+		// as it is now and one disabled meanwhile is neither returned nor adopted.
+		now = time.Now()
+		if freshAvailable, freshAvailability, freshTransient, refreshed, errRefresh := s.refreshLiveCandidates(ctx, now); refreshed {
+			availabilityCandidates = freshAvailability
+			auths = freshAvailability
+			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
+			available = freshAvailable
+			fallbackAuths = highestPriorityAuths(available)
+			if freshAuth := pickSchedulerAuthByID(available, auth.ID); freshAuth != nil {
+				auth = freshAuth
+			} else {
+				releaseAffinityReservation(reservation)
+				// A concurrent binding decides the result before the proposal's fallback.
+				if existingMatch, concurrentNS, concurrent := s.matcher.PeekConcurrentBinding(namespace, agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, replaceableAuthIDs); concurrent {
+					if picked, resolved, errConcurrent := handleConcurrentLCP(existingMatch, concurrentNS); resolved {
+						return picked, true, errConcurrent
+					}
+				}
+				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
+				reportOutcome = nil
+				if errRefresh != nil {
+					return nil, true, errRefresh
+				}
+				auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+				if errPick != nil {
+					return nil, true, errPick
+				}
+				if auth == nil {
+					return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+				}
+			}
+		}
+		for attempt := 0; attempt < maxConcurrentLCPAttempts; attempt++ {
+			crossAccount = matchedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID)
+			bindingCrossAccount = matchedCrossAccount || crossAccount
+			bindAuthID = auth.ID
+			mirrorAG = agNamespace != "" && isAntigravityAuthID(auths, bindAuthID)
+			primaryTargetNS := namespace
+			secondaryTargetNS := agNamespace
+			if mirrorAG && matchedNamespace == agNamespace {
+				primaryTargetNS = agNamespace
+				secondaryTargetNS = namespace
+			}
+			mirrorSecondary := mirrorAG && secondaryTargetNS != "" && secondaryTargetNS != primaryTargetNS
+			preferredBindSessionID := ""
+			if ok && !match.IsFork && !(preferExactModel && matchedNamespace == agNamespace && bindingCrossAccount) && matchedNamespace == primaryTargetNS {
+				preferredBindSessionID = match.SessionID
+			}
+			var (
+				secondaryRes    cliproxysession.MerklePrefixBindResult
+				existingMatch   cliproxysession.MerklePrefixMatch
+				concurrentNS    string
+				secondaryBound  bool
+				concurrentMatch bool
+			)
+			bindRes, secondaryRes, existingMatch, concurrentNS, boundOK, secondaryBound, concurrentMatch = s.matcher.BindFingerprintsWithSessionIDIfUnchanged(
+				primaryTargetNS, secondaryTargetNS, mirrorSecondary,
+				fingerprints, tailFingerprints, envDigest, minPrefixLength,
+				bindAuthID, preferredBindSessionID, startGen, replaceableAuthIDs,
+			)
+			if !concurrentMatch {
+				if primaryTargetNS == agNamespace {
+					agMirrorGen = bindRes.AccessNumber
+					if secondaryBound {
+						primaryGen = secondaryRes.AccessNumber
+					}
+				} else {
+					primaryGen = bindRes.AccessNumber
+					if secondaryBound {
+						agMirrorGen = secondaryRes.AccessNumber
+					}
+				}
+				if opts.Metadata != nil && crossAccount {
+					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+				}
+				break
+			}
+			releaseAffinityReservation(reservation)
+			if picked, resolved, errConcurrent := handleConcurrentLCP(existingMatch, concurrentNS); resolved {
+				return picked, true, errConcurrent
+			}
 			auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
 			if errPick != nil || auth == nil {
 				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
